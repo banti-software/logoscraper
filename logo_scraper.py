@@ -2,21 +2,21 @@
 SportsLogos.net Recent Logo Scraper
 
 Scrapes the most recently uploaded logos from sportslogos.net,
-converts them to SVG vectors using potrace, uploads SVGs to
+converts them to full-color SVG vectors using vtracer, uploads SVGs to
 Google Drive, and generates designs via Nano Banana.
 
 Requirements:
-    pip install requests beautifulsoup4 Pillow potrace google-api-python-client google-auth
+    pip install requests beautifulsoup4 Pillow vtracer google-api-python-client google-auth
 
 Usage:
     # Basic run (scrape + vectorize + save locally)
-    python scripts/logo_scraper.py
+    python logo_scraper.py
 
     # With Google Drive upload (needs credentials)
-    python scripts/logo_scraper.py --drive-folder "Logo Vectors"
+    python logo_scraper.py --drive-folder "Logo Vectors"
 
     # With Nano Banana design generation
-    python scripts/logo_scraper.py --nano-banana --nano-banana-api-key YOUR_KEY
+    python logo_scraper.py --nano-banana --nano-banana-api-key YOUR_KEY
 
 Environment variables:
     GOOGLE_SERVICE_ACCOUNT_FILE  - path to Google service account JSON key
@@ -31,17 +31,13 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import List, Dict, Optional
 from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
 from PIL import Image
-
-try:
-    import potrace
-except ImportError:
-    potrace = None  # type: ignore
+import vtracer
 
 logging.basicConfig(
     level=logging.INFO,
@@ -79,7 +75,7 @@ SESSION.headers.update(HEADERS)
 # 1. Scrape recent logos
 # ---------------------------------------------------------------------------
 
-def scrape_recent_logos(max_logos: int = 20) -> list[dict]:
+def scrape_recent_logos(max_logos: int = 20) -> List[Dict]:
     """Fetch the most recently uploaded logos from sportslogos.net."""
     log.info("Scraping recent logos from %s", RECENT_URL)
 
@@ -87,7 +83,7 @@ def scrape_recent_logos(max_logos: int = 20) -> list[dict]:
     resp.raise_for_status()
 
     soup = BeautifulSoup(resp.text, "html.parser")
-    logos: list[dict] = []
+    logos = []  # type: List[Dict]
 
     # sportslogos.net /new-logos/ page has <a href="/logos/view/..."> with
     # <img src="https://content.sportslogos.net/logos/.../thumbs/..."> inside
@@ -137,7 +133,8 @@ def scrape_recent_logos(max_logos: int = 20) -> list[dict]:
 # 2. Download images
 # ---------------------------------------------------------------------------
 
-def download_image(url: str, referer: Optional[str] = None, fallback_url: Optional[str] = None) -> bytes | None:
+def download_image(url, referer=None, fallback_url=None):
+    # type: (str, Optional[str], Optional[str]) -> Optional[bytes]
     """Download an image and return raw bytes. Falls back to fallback_url on failure."""
     headers = {**HEADERS}
     if referer:
@@ -161,27 +158,22 @@ def download_image(url: str, referer: Optional[str] = None, fallback_url: Option
 
 
 # ---------------------------------------------------------------------------
-# 3. Vectorize to SVG
+# 3. Vectorize to SVG (full-color via vtracer)
 # ---------------------------------------------------------------------------
 
-def image_to_svg(image_bytes: bytes, color: bool = False) -> str:
-    """Convert a raster image to SVG using potrace (matches the TS implementation)."""
-    if potrace is None:
-        raise RuntimeError(
-            "potrace not installed. Run: pip install potrace\n"
-            "Also ensure libpotrace-dev is installed on your system."
-        )
+def vectorize(image_bytes, color=True):
+    # type: (bytes, bool) -> str
+    """Convert a raster image to a full-color SVG using vtracer.
 
-    # Resize to max 1024px wide with Pillow, convert to bitmap
+    vtracer performs color-aware tracing, preserving all color regions
+    and fine detail — unlike potrace which only traces monochrome bitmaps.
+    """
+    import tempfile
+
     img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
 
-    # Composite onto white background
-    bg = Image.new("RGBA", img.size, (255, 255, 255, 255))
-    bg.paste(img, mask=img)
-    img = bg.convert("L")  # grayscale
-
-    # Resize for consistent output
-    max_dim = 1024
+    # Resize for consistent output while preserving detail
+    max_dim = 2048
     if img.width > max_dim or img.height > max_dim:
         ratio = max_dim / max(img.width, img.height)
         img = img.resize(
@@ -189,127 +181,77 @@ def image_to_svg(image_bytes: bytes, color: bool = False) -> str:
             Image.LANCZOS,
         )
 
-    w, h = img.size
+    # vtracer needs file paths for both input and output
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp_in:
+        img.save(tmp_in.name, format="PNG")
+        in_path = tmp_in.name
 
-    # Create bitmap for potrace. Don't pass turnpolicy — the constant name
-    # differs across potrace/potracer package versions and the library default
-    # is fine for logo vectorization.
-    bmp = potrace.Bitmap(img)
-    path = bmp.trace(
-        turdsize=2,
-        alphamax=1.0,
-        opticurve=True,
-        opttolerance=0.2,
-    )
-
-    # Build SVG from traced paths
-    svg_parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" '
-        f'viewBox="0 0 {w} {h}" width="{w}" height="{h}">',
-    ]
-
-    for curve in path:
-        svg_d = []
-        start = curve.start_point
-        svg_d.append(f"M{start.x:.1f},{start.y:.1f}")
-        for segment in curve.segments:
-            if segment.is_corner:
-                svg_d.append(f"L{segment.c.x:.1f},{segment.c.y:.1f}")
-                svg_d.append(f"L{segment.end_point.x:.1f},{segment.end_point.y:.1f}")
-            else:
-                svg_d.append(
-                    f"C{segment.c1.x:.1f},{segment.c1.y:.1f} "
-                    f"{segment.c2.x:.1f},{segment.c2.y:.1f} "
-                    f"{segment.end_point.x:.1f},{segment.end_point.y:.1f}"
-                )
-        svg_d.append("Z")
-        svg_parts.append(f'  <path d="{" ".join(svg_d)}" fill="black" />')
-
-    svg_parts.append("</svg>")
-    return "\n".join(svg_parts)
-
-
-def image_to_svg_cli_fallback(image_bytes: bytes, color: bool = False) -> str:
-    """Fallback: use the potrace CLI binary for high-quality vectorization."""
-    import subprocess
-    import tempfile
-
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
-    bg = Image.new("RGBA", img.size, (255, 255, 255, 255))
-    bg.paste(img, mask=img)
-    gray = bg.convert("L")
-
-    # Use higher resolution for better quality traces
-    max_dim = 2048
-    if gray.width > max_dim or gray.height > max_dim:
-        ratio = max_dim / max(gray.width, gray.height)
-        gray = gray.resize(
-            (int(gray.width * ratio), int(gray.height * ratio)),
-            Image.LANCZOS,
-        )
-
-    # potrace CLI expects PBM/BMP input
-    with tempfile.NamedTemporaryFile(suffix=".bmp", delete=False) as tmp_in:
-        gray.save(tmp_in.name, format="BMP")
-        tmp_in_path = tmp_in.name
-
-    tmp_out_path = tmp_in_path.replace(".bmp", ".svg")
+    out_path = in_path.replace(".png", ".svg")
 
     try:
-        # High-quality potrace settings:
-        #   -s         = SVG output
-        #   -O 0.2     = curve optimization tolerance (tighter = more accurate)
-        #   -t 4       = suppress speckles smaller than 4px
-        #   --alphamax 1.0 = smoothing (0=polygon, 1.34=smooth)
-        #   --tight    = remove whitespace around image
-        cmd = [
-            "potrace", tmp_in_path, "-s", "-o", tmp_out_path,
-            "-O", "0.2",
-            "-t", "4",
-            "--alphamax", "1.0",
-            "--tight",
-        ]
-        subprocess.run(cmd, check=True, capture_output=True)
-        return Path(tmp_out_path).read_text()
+        vtracer.convert_image_to_svg_py(
+            image_path=in_path,
+            out_path=out_path,
+            colormode="color",        # full color tracing
+            hierarchical="stacked",   # layer paths for proper overlap
+            mode="spline",            # smooth bezier curves
+            filter_speckle=4,         # remove noise smaller than 4px
+            color_precision=8,        # higher = more faithful colors (1-16)
+            layer_difference=16,      # color difference threshold per layer
+            corner_threshold=60,      # angle threshold for corners
+            length_threshold=4.0,     # min path segment length
+            max_iterations=10,        # curve fitting iterations
+            splice_threshold=45,      # angle for path splicing
+            path_precision=3,         # decimal precision in SVG paths
+        )
+        return Path(out_path).read_text()
     finally:
-        Path(tmp_in_path).unlink(missing_ok=True)
-        Path(tmp_out_path).unlink(missing_ok=True)
-
-
-def vectorize(image_bytes: bytes, color: bool = False) -> str:
-    """Vectorize with Python binding, fall back to CLI."""
-    if potrace is not None:
-        return image_to_svg(image_bytes, color=color)
-    log.info("Python potrace not available — trying CLI fallback")
-    return image_to_svg_cli_fallback(image_bytes, color=color)
+        Path(in_path).unlink(missing_ok=True)
+        Path(out_path).unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
-# 4. Google Drive upload
+# 4. Google Drive upload (OAuth2 refresh token for personal accounts)
 # ---------------------------------------------------------------------------
 
-def upload_to_drive(
-    file_path: Path,
-    folder_name: str,
-    credentials_file: Optional[str] = None,
-) -> str:
-    """Upload a file to Google Drive and return the file URL."""
-    from google.oauth2 import service_account
+def _get_drive_service():
+    """Build a Google Drive API service using OAuth2 refresh token.
+
+    Env vars:
+        GOOGLE_CLIENT_ID      - OAuth2 client ID (Desktop app)
+        GOOGLE_CLIENT_SECRET  - OAuth2 client secret
+        GOOGLE_REFRESH_TOKEN  - refresh token from one-time auth flow
+    """
+    from google.oauth2.credentials import Credentials
     from googleapiclient.discovery import build
-    from googleapiclient.http import MediaFileUpload
 
-    creds_file = credentials_file or os.environ.get("GOOGLE_SERVICE_ACCOUNT_FILE")
-    if not creds_file:
+    client_id = os.environ.get("GOOGLE_CLIENT_ID")
+    client_secret = os.environ.get("GOOGLE_CLIENT_SECRET")
+    refresh_token = os.environ.get("GOOGLE_REFRESH_TOKEN")
+
+    if not all([client_id, client_secret, refresh_token]):
         raise RuntimeError(
-            "Set GOOGLE_SERVICE_ACCOUNT_FILE env var or pass --credentials-file"
+            "Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and GOOGLE_REFRESH_TOKEN.\n"
+            "Run: python logo_scraper.py --auth"
         )
 
-    creds = service_account.Credentials.from_service_account_file(
-        creds_file, scopes=["https://www.googleapis.com/auth/drive"]
+    creds = Credentials(
+        token=None,
+        refresh_token=refresh_token,
+        client_id=client_id,
+        client_secret=client_secret,
+        token_uri="https://oauth2.googleapis.com/token",
+        scopes=["https://www.googleapis.com/auth/drive.file"],
     )
-    service = build("drive", "v3", credentials=creds)
+    return build("drive", "v3", credentials=creds)
 
-    # Find or create the target folder
+
+def upload_to_drive(file_path, folder_name):
+    # type: (Path, str) -> str
+    """Upload a file to Google Drive and return the file URL."""
+    from googleapiclient.http import MediaFileUpload
+
+    service = _get_drive_service()
     folder_id = _find_or_create_folder(service, folder_name)
 
     media = MediaFileUpload(str(file_path), mimetype="image/svg+xml")
@@ -324,14 +266,15 @@ def upload_to_drive(
         .execute()
     )
 
-    link = uploaded.get("webViewLink", f"https://drive.google.com/file/d/{uploaded['id']}")
+    link = uploaded.get("webViewLink", "https://drive.google.com/file/d/%s" % uploaded["id"])
     log.info("Uploaded %s -> %s", file_path.name, link)
     return link
 
 
-def _find_or_create_folder(service, name: str) -> str:
+def _find_or_create_folder(service, name):
+    # type: (object, str) -> str
     """Find a Drive folder by name, or create it."""
-    query = f"name='{name}' and mimeType='application/vnd.google-apps.folder' and trashed=false"
+    query = "name='%s' and mimeType='application/vnd.google-apps.folder' and trashed=false" % name
     results = service.files().list(q=query, spaces="drive", fields="files(id)").execute()
     files = results.get("files", [])
     if files:
@@ -350,10 +293,8 @@ def _find_or_create_folder(service, name: str) -> str:
 # 5. Nano Banana design generation
 # ---------------------------------------------------------------------------
 
-def generate_nano_banana_design(
-    svg_path: Path,
-    api_key: Optional[str] = None,
-) -> dict | None:
+def generate_nano_banana_design(svg_path, api_key=None):
+    # type: (Path, Optional[str]) -> Optional[Dict]
     """
     Generate a design using Nano Banana for the given SVG.
 
@@ -399,6 +340,44 @@ def generate_nano_banana_design(
     return {"status": "stub", "message": "Replace with real Nano Banana API integration"}
 
 
+def do_oauth_flow():
+    """One-time interactive OAuth2 flow to get a refresh token for personal Drive."""
+    from google_auth_oauthlib.flow import InstalledAppFlow
+
+    client_id = os.environ.get("GOOGLE_CLIENT_ID")
+    client_secret = os.environ.get("GOOGLE_CLIENT_SECRET")
+
+    if not client_id or not client_secret:
+        print("\n=== Google Drive OAuth Setup ===")
+        print("1. Go to https://console.cloud.google.com/apis/credentials")
+        print("2. Create an OAuth 2.0 Client ID (type: Desktop app)")
+        print("3. Enable the Google Drive API for your project")
+        print("4. Set env vars and re-run:")
+        print("   export GOOGLE_CLIENT_ID=your_client_id")
+        print("   export GOOGLE_CLIENT_SECRET=your_client_secret")
+        print("   python logo_scraper.py --auth")
+        return
+
+    flow = InstalledAppFlow.from_client_config(
+        {
+            "installed": {
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+            }
+        },
+        scopes=["https://www.googleapis.com/auth/drive.file"],
+    )
+    creds = flow.run_local_server(port=0)
+
+    print("\n=== Success! ===")
+    print("Set these env vars on Railway:")
+    print("  GOOGLE_REFRESH_TOKEN=%s" % creds.refresh_token)
+    print("  GOOGLE_CLIENT_ID=%s" % client_id)
+    print("  GOOGLE_CLIENT_SECRET=%s" % client_secret)
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -413,13 +392,12 @@ def _safe_filename(name: str) -> str:
 # ---------------------------------------------------------------------------
 
 def run(
-    max_logos: int = 20,
-    color: bool = False,
-    drive_folder: Optional[str] = None,
-    credentials_file: Optional[str] = None,
-    nano_banana: bool = False,
-    nano_banana_api_key: Optional[str] = None,
+    max_logos=20,
+    drive_folder=None,
+    nano_banana=False,
+    nano_banana_api_key=None,
 ):
+    # type: (int, Optional[str], bool, Optional[str]) -> list
     """End-to-end pipeline: scrape -> vectorize -> upload -> generate designs."""
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -459,7 +437,7 @@ def run(
 
         # 3. Vectorize
         try:
-            svg_content = vectorize(image_bytes, color=color)
+            svg_content = vectorize(image_bytes)
             svg_path = svg_dir / f"{logo['name']}.svg"
             svg_path.write_text(svg_content)
             entry["svg_path"] = str(svg_path)
@@ -473,7 +451,7 @@ def run(
         # 4. Upload to Google Drive
         if drive_folder:
             try:
-                link = upload_to_drive(svg_path, drive_folder, credentials_file)
+                link = upload_to_drive(svg_path, drive_folder)
                 entry["drive_link"] = link
             except Exception as exc:
                 log.error("  Drive upload failed: %s", exc)
@@ -518,15 +496,12 @@ def main():
         "--max-logos", type=int, default=20, help="Max logos to process (default: 20)"
     )
     parser.add_argument(
-        "--color", action="store_true", help="Use color vectorization (multi-layer)"
-    )
-    parser.add_argument(
         "--drive-folder", type=str, default=None,
         help="Google Drive folder name to upload SVGs to"
     )
     parser.add_argument(
-        "--credentials-file", type=str, default=None,
-        help="Path to Google service account JSON key"
+        "--auth", action="store_true",
+        help="Run one-time OAuth2 flow to get a Google refresh token"
     )
     parser.add_argument(
         "--nano-banana", action="store_true",
@@ -538,11 +513,13 @@ def main():
     )
     args = parser.parse_args()
 
+    if args.auth:
+        do_oauth_flow()
+        return
+
     run(
         max_logos=args.max_logos,
-        color=args.color,
         drive_folder=args.drive_folder,
-        credentials_file=args.credentials_file,
         nano_banana=args.nano_banana,
         nano_banana_api_key=args.nano_banana_api_key,
     )

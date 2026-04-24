@@ -1,4 +1,7 @@
 requests>=2.31,<3
 beautifulsoup4>=4.12,<5
 Pillow>=10.0,<12
-potracer>=0.0.4
+vtracer>=0.6
+google-api-python-client>=2.100
+google-auth>=2.23
+google-auth-oauthlib>=1.1
