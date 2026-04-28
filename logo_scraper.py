@@ -340,6 +340,87 @@ def generate_nano_banana_design(svg_path, api_key=None):
     return {"status": "stub", "message": "Replace with real Nano Banana API integration"}
 
 
+# ---------------------------------------------------------------------------
+# 6. Email status report via Resend
+# ---------------------------------------------------------------------------
+
+def send_status_email(results):
+    # type: (list) -> None
+    """Send a status email with scrape results via Resend.
+
+    Env vars:
+        RESEND_API_KEY  - Resend API key
+        EMAIL_TO        - comma-separated recipient emails
+        EMAIL_FROM      - sender email (must be verified domain in Resend)
+    """
+    api_key = os.environ.get("RESEND_API_KEY")
+    email_to = os.environ.get("EMAIL_TO", "")
+    email_from = os.environ.get("EMAIL_FROM", "Logo Scraper <onboarding@resend.dev>")
+
+    if not api_key or not email_to:
+        log.warning("RESEND_API_KEY or EMAIL_TO not set — skipping email.")
+        return
+
+    recipients = [e.strip() for e in email_to.split(",") if e.strip()]
+    ok = sum(1 for r in results if "svg_path" in r)
+    uploaded = sum(1 for r in results if "drive_link" in r)
+    failed = len(results) - ok
+
+    # Build HTML body
+    logo_rows = ""
+    for r in results:
+        name = r.get("alt", r.get("name", "Unknown"))
+        status = "Uploaded" if r.get("drive_link") else "Failed" if r.get("error") else "Vectorized"
+        color = "#22c55e" if status == "Uploaded" else "#ef4444" if status == "Failed" else "#eab308"
+        link = r.get("drive_link", r.get("page_url", "#"))
+        logo_rows += (
+            '<tr>'
+            '<td style="padding:8px 12px;border-bottom:1px solid #eee;">'
+            '<a href="%s" style="color:#2563eb;text-decoration:none;">%s</a></td>'
+            '<td style="padding:8px 12px;border-bottom:1px solid #eee;">'
+            '<span style="color:%s;font-weight:600;">%s</span></td>'
+            '</tr>' % (link, name, color, status)
+        )
+
+    html = """
+    <div style="font-family:-apple-system,sans-serif;max-width:600px;margin:0 auto;">
+      <h2 style="color:#1e293b;">Logo Scraper Report</h2>
+      <p style="color:#64748b;">Scraped <strong>%d</strong> logos &mdash;
+         <span style="color:#22c55e;">%d uploaded</span>,
+         <span style="color:#ef4444;">%d failed</span></p>
+      <table style="width:100%%;border-collapse:collapse;margin-top:16px;">
+        <tr style="background:#f8fafc;">
+          <th style="padding:8px 12px;text-align:left;border-bottom:2px solid #e2e8f0;">Logo</th>
+          <th style="padding:8px 12px;text-align:left;border-bottom:2px solid #e2e8f0;">Status</th>
+        </tr>
+        %s
+      </table>
+    </div>
+    """ % (len(results), uploaded, failed, logo_rows)
+
+    payload = {
+        "from": email_from,
+        "to": recipients,
+        "subject": "Logo Scraper: %d logos scraped, %d uploaded" % (len(results), uploaded),
+        "html": html,
+    }
+
+    try:
+        resp = requests.post(
+            "https://api.resend.com/emails",
+            headers={
+                "Authorization": "Bearer %s" % api_key,
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=15,
+        )
+        resp.raise_for_status()
+        log.info("Status email sent to %s", ", ".join(recipients))
+    except Exception as exc:
+        log.error("Failed to send email: %s", exc)
+
+
 def do_oauth_flow():
     """One-time interactive OAuth2 flow to get a refresh token for personal Drive."""
     from google_auth_oauthlib.flow import InstalledAppFlow
@@ -480,6 +561,9 @@ def run(
     if drive_folder:
         uploaded = sum(1 for r in results if "drive_link" in r)
         log.info("  Uploaded to Drive: %d", uploaded)
+
+    # 6. Send status email
+    send_status_email(results)
 
     return results
 
